@@ -1,11 +1,16 @@
 import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import inspect
+import io
 import os
 import re
 import threading
 import time
 import traceback
+from PIL import Image
 import requests
+from requests.adapters import HTTPAdapter
 from flask import Flask, request
 from google import genai
 from google.genai import types
@@ -25,6 +30,13 @@ if not GEMINI_KEY:
 
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
+
+# Tái sử dụng HTTP connection pool để giảm TCP/TLS handshake khi tải ảnh
+_http_session = requests.Session()
+_http_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+_http_session.mount("http://", _http_adapter)
+_http_session.mount("https://", _http_adapter)
+_image_executor = ThreadPoolExecutor(max_workers=4)
 
 # Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và các model có sẵn
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
@@ -48,6 +60,8 @@ MODELS_HARD = [
 # Không cắt giảm lịch sử lưu trong mỗi cuộc trò chuyện
 MAX_ACTIVE_CHATS = int(os.environ.get("MAX_ACTIVE_CHATS", "500"))
 MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", str(12 * 1024 * 1024)))
+MAX_IMAGE_SIDE = int(os.environ.get("MAX_IMAGE_SIDE", "1600"))
+IMAGE_DEBUG_LOG = os.environ.get("IMAGE_DEBUG_LOG", "false").lower() == "true"
 
 BOT_NAME = os.environ.get("BOT_NAME", "Thouser").strip()
 
@@ -193,7 +207,70 @@ def detect_image_mime_type(data: bytes, hint: str = "") -> str:
     return ""
 
 
-def _collect_media_from_any(obj, urls: list, file_ids: list, visited: set, depth: int = 0):
+def _optimize_image_for_ai(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Dùng Pillow chuẩn hóa & thu gọn kích thước ảnh lớn để gửi AI nhanh hơn."""
+    if not data:
+        return b"", ""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            fmt = (img.format or "").upper()
+            if fmt == "JPEG":
+                out_mime = "image/jpeg"
+            elif fmt == "PNG":
+                out_mime = "image/png"
+            elif fmt == "WEBP":
+                out_mime = "image/webp"
+            else:
+                out_mime = mime or "image/jpeg"
+
+            # Chỉ resize nếu vượt ngưỡng để giữ độ nét cho OCR/phân tích kỹ thuật
+            w, h = img.size
+            max_side = max(w, h)
+            resized = False
+            if max_side > MAX_IMAGE_SIDE:
+                scale = MAX_IMAGE_SIDE / float(max_side)
+                img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+                resized = True
+
+            # Nếu ảnh đã nhỏ và đúng định dạng thì giữ nguyên bytes gốc để tiết kiệm CPU
+            if not resized and len(data) <= 2 * 1024 * 1024 and out_mime in {"image/jpeg", "image/png", "image/webp"}:
+                return data, out_mime
+
+            buf = io.BytesIO()
+            if out_mime == "image/png":
+                img.save(buf, format="PNG", optimize=True)
+            elif out_mime == "image/webp":
+                img.save(buf, format="WEBP", quality=85)
+            else:
+                if img.mode in ("RGBA", "LA", "P"):
+                    img = img.convert("RGB")
+                img.save(buf, format="JPEG", quality=85, optimize=True)
+                out_mime = "image/jpeg"
+            return buf.getvalue(), out_mime
+    except Exception:
+        return data, mime
+
+
+def _decode_base64_image(raw_str: str) -> tuple[bytes, str]:
+    s = (raw_str or "").strip()
+    mime_hint = ""
+    if s.startswith("data:image/"):
+        header, _, b64_part = s.partition(",")
+        mime_hint = header.split(";")[0].replace("data:", "").strip()
+        s = b64_part
+    if len(s) < 128 or not re.fullmatch(r"[A-Za-z0-9+/=\r\n]+", s):
+        return b"", ""
+    try:
+        decoded = base64.b64decode(s, validate=False)[:MAX_IMAGE_BYTES]
+        mime = detect_image_mime_type(decoded, mime_hint)
+        if mime in {"image/jpeg", "image/png", "image/webp"}:
+            return _optimize_image_for_ai(decoded, mime)
+    except Exception:
+        pass
+    return b"", ""
+
+
+def _collect_media_from_any(obj, urls: list, file_ids: list, inline_images: list, visited: set, depth: int = 0):
     if obj is None or depth > 8:
         return
 
@@ -201,9 +278,19 @@ def _collect_media_from_any(obj, urls: list, file_ids: list, visited: set, depth
         s = obj.strip()
         if s.startswith(("http://", "https://")):
             urls.append(s)
+        elif s.startswith("data:image/"):
+            decoded, mime = _decode_base64_image(s)
+            if decoded and mime:
+                inline_images.append((decoded, mime))
         return
 
     if isinstance(obj, (bytes, bytearray)):
+        raw = bytes(obj)[:MAX_IMAGE_BYTES]
+        mime = detect_image_mime_type(raw)
+        if mime in {"image/jpeg", "image/png", "image/webp"}:
+            opt_raw, opt_mime = _optimize_image_for_ai(raw, mime)
+            if opt_raw and opt_mime:
+                inline_images.append((opt_raw, opt_mime))
         return
 
     if isinstance(obj, dict):
@@ -222,13 +309,17 @@ def _collect_media_from_any(obj, urls: list, file_ids: list, visited: set, depth
                     urls.append(val_s)
                 elif "file_id" in key_str or key_str in {"photo_id", "image_id", "media_id"}:
                     file_ids.append(val_s)
+                elif any(t in key_str for t in ("base64", "image_data", "photo_data")):
+                    decoded, mime = _decode_base64_image(val_s)
+                    if decoded and mime:
+                        inline_images.append((decoded, mime))
             else:
-                _collect_media_from_any(v, urls, file_ids, visited, depth + 1)
+                _collect_media_from_any(v, urls, file_ids, inline_images, visited, depth + 1)
         return
 
     if isinstance(obj, (list, tuple, set)):
         for item in obj:
-            _collect_media_from_any(item, urls, file_ids, visited, depth + 1)
+            _collect_media_from_any(item, urls, file_ids, inline_images, visited, depth + 1)
         return
 
     # Đối tượng Python của zalo_bot
@@ -255,8 +346,8 @@ def _collect_media_from_any(obj, urls: list, file_ids: list, visited: set, depth
                 urls.append(val_s)
             elif "file_id" in attr_l or attr_l in {"photo_id", "image_id"}:
                 file_ids.append(val_s)
-        elif isinstance(val, (dict, list, tuple)) or hasattr(val, "__dict__"):
-            _collect_media_from_any(val, urls, file_ids, visited, depth + 1)
+        elif isinstance(val, (dict, list, tuple, bytes, bytearray)) or hasattr(val, "__dict__"):
+            _collect_media_from_any(val, urls, file_ids, inline_images, visited, depth + 1)
 
 
 def _resolve_file_id_to_url(file_id: str) -> str:
@@ -264,7 +355,7 @@ def _resolve_file_id_to_url(file_id: str) -> str:
         return ""
     try:
         api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/getFile"
-        resp = requests.get(api_url, params={"file_id": file_id}, timeout=15)
+        resp = _http_session.get(api_url, params={"file_id": file_id}, timeout=10)
         if resp.ok:
             data = resp.json()
             result = data.get("result") or data.get("data") or {}
@@ -274,7 +365,8 @@ def _resolve_file_id_to_url(file_id: str) -> str:
                     return path
                 return f"https://bot-api.zaloplatforms.com/file/bot{ZALO_TOKEN}/{path.lstrip('/')}"
     except Exception as e:
-        print(f"[ZALO GET_FILE API ERROR] {type(e).__name__}: {e}", flush=True)
+        if IMAGE_DEBUG_LOG:
+            print(f"[ZALO GET_FILE API ERROR] {type(e).__name__}: {e}", flush=True)
     return ""
 
 
@@ -285,7 +377,7 @@ def _fetch_image_bytes(url: str) -> tuple[bytes, str]:
     ]
     for headers in header_variants:
         try:
-            resp = requests.get(url, headers=headers, timeout=25)
+            resp = _http_session.get(url, headers=headers, timeout=15)
             if not resp.ok:
                 continue
             raw = resp.content[:MAX_IMAGE_BYTES]
@@ -298,9 +390,10 @@ def _fetch_image_bytes(url: str) -> tuple[bytes, str]:
                 if any(ext in url.lower() for ext in (".jpg", ".jpeg", ".png", ".webp")) or "image" in ctype.lower():
                     mime = "image/jpeg"
             if mime in {"image/jpeg", "image/png", "image/webp"}:
-                return raw, mime
+                return _optimize_image_for_ai(raw, mime)
         except Exception as e:
-            print(f"[ZALO IMAGE FETCH WARN] {url} -> {type(e).__name__}: {e}", flush=True)
+            if IMAGE_DEBUG_LOG:
+                print(f"[ZALO IMAGE FETCH WARN] {url} -> {type(e).__name__}: {e}", flush=True)
     return b"", ""
 
 
@@ -308,27 +401,34 @@ def extract_images_from_update(update: Update) -> list[tuple[bytes, str]]:
     raw_payload = getattr(_thread_raw_payload, "data", None)
     urls = []
     file_ids = []
+    inline_images = []
     visited = set()
 
     if raw_payload is not None:
-        _collect_media_from_any(raw_payload, urls, file_ids, visited)
-    _collect_media_from_any(getattr(update, "message", None), urls, file_ids, visited)
+        _collect_media_from_any(raw_payload, urls, file_ids, inline_images, visited)
+    _collect_media_from_any(getattr(update, "message", None), urls, file_ids, inline_images, visited)
 
-    for fid in dict.fromkeys(file_ids):
-        resolved = _resolve_file_id_to_url(fid)
-        if resolved:
-            urls.append(resolved)
+    unique_file_ids = list(dict.fromkeys(file_ids))[:4]
+    if unique_file_ids:
+        resolved_futures = [_image_executor.submit(_resolve_file_id_to_url, fid) for fid in unique_file_ids]
+        for fut in resolved_futures:
+            resolved = fut.result()
+            if resolved:
+                urls.append(resolved)
 
-    unique_urls = list(dict.fromkeys(urls))
-    print(f"[ZALO PHOTO DEBUG] urls={unique_urls} | file_ids={list(dict.fromkeys(file_ids))}", flush=True)
+    unique_urls = list(dict.fromkeys(urls))[:6]
+    if IMAGE_DEBUG_LOG:
+        print(f"[ZALO PHOTO DEBUG] urls={unique_urls} | file_ids={unique_file_ids}", flush=True)
 
-    images = []
-    for u in unique_urls:
-        raw, mime = _fetch_image_bytes(u)
-        if raw and mime:
-            images.append((raw, mime))
-            if len(images) >= 4:
-                break
+    images = list(inline_images[:4])
+    if len(images) < 4 and unique_urls:
+        fetch_futures = [_image_executor.submit(_fetch_image_bytes, u) for u in unique_urls]
+        for fut in fetch_futures:
+            raw, mime = fut.result()
+            if raw and mime:
+                images.append((raw, mime))
+                if len(images) >= 4:
+                    break
     return images
 
 
@@ -361,12 +461,16 @@ def generate_ai_reply_auto(
     candidate_models = MODELS_HARD if is_hard else MODELS_LIGHT
     last_err = None
 
+    max_tokens = 1200 if is_hard else 512
     for model_name in candidate_models:
         try:
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={"system_instruction": SYSTEM_INSTRUCTION},
+                config={
+                    "system_instruction": SYSTEM_INSTRUCTION,
+                    "max_output_tokens": max_tokens,
+                },
             )
             raw_text = (getattr(response, "text", None) or "").strip()
             reply_text = sanitize_reply(raw_text)
