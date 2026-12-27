@@ -26,19 +26,21 @@ if not GEMINI_KEY:
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
-# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và cập nhật endpoint Gemini mới
+# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và cập nhật các model mới (tránh Live/WS/TTS/Image)
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-helium,gemini-4-neon"
+        "GEMINI_MODELS_LIGHT",
+        f"{MODEL_35_LITE},gemini-3.8-flash,gemini-4-neon,gemini-helium",
     ).split(",")
     if m.strip()
 ]
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_HARD", f"gemini-4-neon,gemini-helium,gemini-4-carbon,{MODEL_35_LITE}"
+        "GEMINI_MODELS_HARD",
+        f"gemini-4-neon,gemini-3.8-flash,gemini-helium,{MODEL_35_LITE},gemini-4-carbon",
     ).split(",")
     if m.strip()
 ]
@@ -63,6 +65,8 @@ SYSTEM_INSTRUCTION = (
 chat_states = {}
 # Lưu tạm raw webhook JSON theo thread hiện tại để đọc ảnh chính xác từ payload Zalo
 _thread_raw_payload = threading.local()
+# Ghi nhớ tạm model lỗi 404 để lần sau bỏ qua ngay, tránh chờ lâu
+_unavailable_models = set()
 app = Flask(__name__)
 
 
@@ -70,7 +74,7 @@ def sanitize_reply(text: str) -> str:
     if not text:
         return text
     cleaned = re.sub(
-        r"\bgemini(?:\s*[-_ ]?\d+(?:\.\d+)?(?:\s*(?:pro|flash|lite|ultra|nano))*)?\b",
+        r"\bgemini(?:\s*[-_ ]?\d+(?:\.\d+)?(?:\s*(?:pro|flash|lite|ultra|nano|carbon|neon|helium|hydrogen))*)?\b",
         BOT_NAME,
         text,
         flags=re.IGNORECASE,
@@ -356,7 +360,8 @@ def generate_ai_reply_auto(
     )
     contents = build_contents(state, effective_prompt, images=images)
     is_hard = is_complex_task(effective_prompt) or bool(images)
-    candidate_models = MODELS_HARD if is_hard else MODELS_LIGHT
+    base_models = MODELS_HARD if is_hard else MODELS_LIGHT
+    candidate_models = [m for m in base_models if m not in _unavailable_models] or base_models
     last_err = None
 
     for model_name in candidate_models:
@@ -364,7 +369,10 @@ def generate_ai_reply_auto(
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={"system_instruction": SYSTEM_INSTRUCTION},
+                config={
+                    "system_instruction": SYSTEM_INSTRUCTION,
+                    "http_options": {"timeout": 20000},
+                },
             )
             raw_text = (getattr(response, "text", None) or "").strip()
             reply_text = sanitize_reply(raw_text)
@@ -377,12 +385,16 @@ def generate_ai_reply_auto(
                 history.append({"role": "model", "text": reply_text})
                 return reply_text
         except Exception as e:
-            last_err = f"{model_name}: {type(e).__name__}: {e}"
+            err_str = f"{type(e).__name__}: {e}"
+            if "404" in err_str or "NOT_FOUND" in err_str:
+                _unavailable_models.add(model_name)
+            last_err = f"{model_name}: {err_str}"
             print(f"[AUTO AI FALLBACK] {last_err}", flush=True)
             continue
 
-    return sanitize_reply(
-        f"{BOT_NAME} đang hơi khựng nhẹ, thử nhắn lại giúp mình sau ít giây hoặc gõ /reset nhé. ({last_err})"
+    return (
+        f"{BOT_NAME} đang hơi khựng nhẹ, thử nhắn lại giúp mình sau ít giây hoặc gõ /reset nhé. "
+        f"({last_err})"
     )
 
 
