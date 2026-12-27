@@ -26,17 +26,19 @@ if not GEMINI_KEY:
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
-# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và các model có sẵn
+# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và cập nhật endpoint Gemini mới
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
-    for m in os.environ.get("GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-2.5-flash").split(",")
+    for m in os.environ.get(
+        "GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-helium,gemini-4-neon"
+    ).split(",")
     if m.strip()
 ]
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_HARD", f"gemini-2.5-flash,{MODEL_35_LITE},gemini-2.5-pro"
+        "GEMINI_MODELS_HARD", f"gemini-4-neon,gemini-helium,gemini-4-carbon,{MODEL_35_LITE}"
     ).split(",")
     if m.strip()
 ]
