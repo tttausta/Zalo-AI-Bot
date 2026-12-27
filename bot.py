@@ -26,7 +26,7 @@ if not GEMINI_KEY:
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
-# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và cập nhật các endpoint Gemini mới
+# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và các model có sẵn
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
@@ -492,6 +492,7 @@ def webhook():
         try:
             update = Update.de_json(data, bot)
             if update is not None:
+                # Nếu là tin nhắn không có .text (ví dụ gửi ảnh) và filters.PHOTO không bắt kịp, vẫn gọi xử lý ảnh
                 msg = getattr(update, "message", None)
                 if msg is not None and not getattr(msg, "text", None):
                     handle_photo(update, None)
