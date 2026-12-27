@@ -30,20 +30,17 @@ ai_client = genai.Client(api_key=GEMINI_KEY)
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
-    for m in os.environ.get(
-        "GEMINI_MODELS_LIGHT", 
-        f"{MODEL_35_LITE},gemini-3.8-flash,gemini-helium"
-    ).split(",")
+    for m in os.environ.get("GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-2.5-flash").split(",")
     if m.strip()
 ]
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_HARD", 
-        f"gemini-helium,,gemini-3.8-flash,{MODEL_35_LITE}"
+        "GEMINI_MODELS_HARD", f"gemini-helium,gemini-2.5-flash,{MODEL_35_LITE},gemini-2.5-pro"
     ).split(",")
     if m.strip()
 ]
+
 
 # Không cắt giảm lịch sử lưu trong mỗi cuộc trò chuyện
 MAX_ACTIVE_CHATS = int(os.environ.get("MAX_ACTIVE_CHATS", "500"))
