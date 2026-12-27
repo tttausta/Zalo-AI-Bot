@@ -26,20 +26,17 @@ if not GEMINI_KEY:
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
-# Cập nhật model mới theo danh sách hiện hành, vẫn giữ gemini-3.5-flash-lite
+# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và các model có sẵn
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
-    for m in os.environ.get(
-        "GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-3.8-flash,gemini-4-hydrogen"
-    ).split(",")
+    for m in os.environ.get("GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-2.5-flash").split(",")
     if m.strip()
 ]
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_HARD",
-        f"gemini-3.8-flash,gemini-helium,gemini-4-carbon,{MODEL_35_LITE}",
+        "GEMINI_MODELS_HARD", f"gemini-2.5-flash,{MODEL_35_LITE},gemini-2.5-pro"
     ).split(",")
     if m.strip()
 ]
@@ -230,6 +227,7 @@ def _collect_media_from_any(obj, urls: list, file_ids: list, visited: set, depth
             _collect_media_from_any(item, urls, file_ids, visited, depth + 1)
         return
 
+    # Đối tượng Python của zalo_bot
     obj_id = id(obj)
     if obj_id in visited:
         return
@@ -291,6 +289,7 @@ def _fetch_image_bytes(url: str) -> tuple[bytes, str]:
                 continue
             ctype = resp.headers.get("Content-Type", "")
             mime = detect_image_mime_type(raw, f"{url} {ctype}")
+            # Nếu tải được file nhị phân không phải HTML/JSON và có đuôi ảnh phổ biến thì coi là ảnh
             if not mime and "text/html" not in ctype.lower() and "application/json" not in ctype.lower():
                 if any(ext in url.lower() for ext in (".jpg", ".jpeg", ".png", ".webp")) or "image" in ctype.lower():
                     mime = "image/jpeg"
@@ -358,40 +357,30 @@ def generate_ai_reply_auto(
     candidate_models = MODELS_HARD if is_hard else MODELS_LIGHT
     last_err = None
 
-    configs_to_try = [
-        types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            tools=[{"google_search": {}}],
-        ),
-        types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION),
-    ]
-
     for model_name in candidate_models:
-        for cfg in configs_to_try:
-            try:
-                response = ai_client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=cfg,
+        try:
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config={"system_instruction": SYSTEM_INSTRUCTION},
+            )
+            raw_text = (getattr(response, "text", None) or "").strip()
+            reply_text = sanitize_reply(raw_text)
+            if reply_text:
+                history = state["history"]
+                history_note = (
+                    f"{effective_prompt} [Đã gửi {len(images)} ảnh]" if images else effective_prompt
                 )
-                raw_text = (getattr(response, "text", None) or "").strip()
-                reply_text = sanitize_reply(raw_text)
-                if reply_text:
-                    history = state["history"]
-                    history_note = (
-                        f"{effective_prompt} [Đã gửi {len(images)} ảnh]" if images else effective_prompt
-                    )
-                    history.append({"role": "user", "text": history_note})
-                    history.append({"role": "model", "text": reply_text})
-                    return reply_text
-            except Exception as e:
-                last_err = f"{model_name}: {type(e).__name__}: {e}"
-                print(f"[AUTO AI FALLBACK] {last_err}", flush=True)
-                continue
+                history.append({"role": "user", "text": history_note})
+                history.append({"role": "model", "text": reply_text})
+                return reply_text
+        except Exception as e:
+            last_err = f"{model_name}: {type(e).__name__}: {e}"
+            print(f"[AUTO AI FALLBACK] {last_err}", flush=True)
+            continue
 
-    return (
-        f"{BOT_NAME} đang hơi khựng nhẹ, thử nhắn lại giúp mình sau ít giây hoặc gõ /reset nhé. "
-        f"({last_err})"
+    return sanitize_reply(
+        f"{BOT_NAME} đang hơi khựng nhẹ, thử nhắn lại giúp mình sau ít giây hoặc gõ /reset nhé. ({last_err})"
     )
 
 
@@ -499,6 +488,7 @@ def webhook():
         try:
             update = Update.de_json(data, bot)
             if update is not None:
+                # Nếu là tin nhắn không có .text (ví dụ gửi ảnh) và filters.PHOTO không bắt kịp, vẫn gọi xử lý ảnh
                 msg = getattr(update, "message", None)
                 if msg is not None and not getattr(msg, "text", None):
                     handle_photo(update, None)
