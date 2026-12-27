@@ -36,7 +36,7 @@ MODELS_LIGHT = [
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_HARD", f"gemini-helium,gemini-2.5-flash,{MODEL_35_LITE},gemini-2.5-pro"
+        "GEMINI_MODELS_HARD", f"gemini-2.5-flash,{MODEL_35_LITE},gemini-2.5-pro,gemini-helium"
     ).split(",")
     if m.strip()
 ]
