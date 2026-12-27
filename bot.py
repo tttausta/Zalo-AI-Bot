@@ -30,13 +30,17 @@ ai_client = genai.Client(api_key=GEMINI_KEY)
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
-    for m in os.environ.get("GEMINI_MODELS_LIGHT", f"{MODEL_35_LITE},gemini-helium,gemini-2.5-flash").split(",")
+    for m in os.environ.get(
+        "GEMINI_MODELS_LIGHT", 
+        f"{MODEL_35_LITE},gemini-3.8-flash,gemini-helium"
+    ).split(",")
     if m.strip()
 ]
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-    "GEMINI_MODELS_HARD", f"gemini-2.5-flash,gemini-helium,{MODEL_35_LITE},gemini-2.5-pro"
+        "GEMINI_MODELS_HARD", 
+        f"gemini-helium,,gemini-3.8-flash,{MODEL_35_LITE}"
     ).split(",")
     if m.strip()
 ]
